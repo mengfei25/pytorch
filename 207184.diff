@@ -1,0 +1,181 @@
+diff --git a/test/inductor/test_deterministic.py b/test/inductor/test_deterministic.py
+index 23e5c7709ae01..7acd75777f60c 100644
+--- a/test/inductor/test_deterministic.py
++++ b/test/inductor/test_deterministic.py
+@@ -157,16 +157,11 @@ def test_fp_fusion(self, deterministic, fp_fusion):
+         ):
+             x = torch.randn(16, device=GPU_TYPE)
+             _, (code,) = run_and_get_code(torch.compile(lambda x: x * 2 + 1), x)
+-        # Deterministic mode also turns off Triton's contraction.
+-        triton_fusion = fp_fusion and not deterministic
+-        self.assertIn(f"'enable_fp_fusion': {triton_fusion}", code)
+-
+-    @parametrize(
+-        "deterministic,fp_fusion",
+-        [(True, True), (False, False)],
+-        name_fn=lambda d, f: "deterministic" if d else "fp_fusion_off",
+-    )
+-    def test_pointwise_config_numerics(self, deterministic, fp_fusion):
++        # Deterministic mode alone keeps FMA contraction.
++        self.assertIn(f"'enable_fp_fusion': {fp_fusion}", code)
++
++    @inductor_config.patch({"deterministic": True, "triton.enable_fp_fusion": False})
++    def test_pointwise_config_numerics(self):
+         # XBLOCK=128 and XBLOCK=256 contract different products into an FMA here.
+         def fn(x, buf):
+             return x / x.shape[0] * 0.01 + buf * 0.99
+@@ -185,12 +180,6 @@ def bench(self, launcher, *args, **kwargs):
+ 
+             torch._dynamo.reset()
+             with (
+-                inductor_config.patch(
+-                    {
+-                        "deterministic": deterministic,
+-                        "triton.enable_fp_fusion": fp_fusion,
+-                    }
+-                ),
+                 fresh_cache(),
+                 unittest.mock.patch.object(CachingAutotuner, "bench", bench),
+             ):
+diff --git a/test/inductor/test_triton_helpers.py b/test/inductor/test_triton_helpers.py
+index 6205c6d076f2c..d3bedc4e1f8d6 100644
+--- a/test/inductor/test_triton_helpers.py
++++ b/test/inductor/test_triton_helpers.py
+@@ -220,10 +220,10 @@ def test_kernel_online_softmax_combine(
+             result_max, result_sum = online_softmax_combine_with_sum(
+                 a, sa, b, sb, FAST, STRICT
+             )
+-            expected_sum = tl.fma(sa, scale_a, sb * scale_b)
++            expected_sum = sa * scale_a + sb * scale_b
+         else:
+             result_max, result_sum = online_softmax_combine(a, sa, b, FAST, STRICT)
+-            expected_sum = tl.fma(sa, scale_a, scale_b)
++            expected_sum = sa * scale_a + scale_b
+         tl.store(actual_ptr + offsets, result_max, mask)
+         tl.store(actual_ptr + offsets + N, result_sum, mask)
+         tl.store(expected_ptr + offsets, maximum_value, mask)
+diff --git a/torch/_inductor/codegen/triton.py b/torch/_inductor/codegen/triton.py
+index dd2c0b943aa11..32904dfdb1103 100644
+--- a/torch/_inductor/codegen/triton.py
++++ b/torch/_inductor/codegen/triton.py
+@@ -112,7 +112,6 @@
+     sympy_subs,
+     TMA_ALIGNMENT,
+     TRITON_FLOAT8_DTYPES,
+-    triton_fp_fusion_enabled,
+     triton_type,
+     triton_version_uses_attrs_dict,
+     upcast_compute_type,
+@@ -8114,7 +8113,9 @@ def gen_common_triton_imports(cls) -> str:
+     @classmethod
+     def triton_meta_common(cls) -> TritonMeta:
+         return {
+-            "enable_fp_fusion": triton_fp_fusion_enabled(),
++            "enable_fp_fusion": (
++                config.triton.enable_fp_fusion and not config.emulate_precision_casts
++            ),
+             "launch_pdl": cls._enable_pdl_codegen(),
+             "disable_ftz": config.eager_numerics.disable_ftz,
+         }
+diff --git a/torch/_inductor/config.py b/torch/_inductor/config.py
+index a3b1af8e89fab..821979820e716 100644
+--- a/torch/_inductor/config.py
++++ b/torch/_inductor/config.py
+@@ -1261,8 +1261,7 @@ def use_autoheuristic(name: str) -> bool:
+ split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
+ 
+ # A deterministic mode that skips any on device benchmarking in Inductor
+-# if we know they affect numerics, and turns off Triton's FMA contraction
+-# (see triton.enable_fp_fusion).  WARNING: Expect perf hit in this mode.
++# if we know they affect numerics.  WARNING: Expect perf hit in this mode.
+ deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
+ 
+ # Batch-invariant mode: stable per-sample compiled kernel across batch sizes. Implies deterministic.
+@@ -2467,8 +2466,7 @@ class triton:
+     # Let Triton contract multiply-adds in Inductor's generated kernels into FMAs.
+     # Which multiply-adds become FMAs can depend on the block size, so disable this
+     # for results that do not depend on the configs autotuning picks.
+-    # Deterministic mode and emulate_precision_casts also disable it. Explicit FMAs
+-    # (tl.fma, e.g. in triton_helpers) are kept either way.
++    # emulate_precision_casts also disables it.
+     enable_fp_fusion = os.environ.get("TORCHINDUCTOR_ENABLE_FP_FUSION", "1") == "1"
+ 
+     # max autotune gemm with cublasLt
+diff --git a/torch/_inductor/runtime/triton_helpers.py b/torch/_inductor/runtime/triton_helpers.py
+index c4357f1dad443..b8842711d2f1f 100644
+--- a/torch/_inductor/runtime/triton_helpers.py
++++ b/torch/_inductor/runtime/triton_helpers.py
+@@ -481,7 +481,7 @@ def online_softmax_combine(
+     # Should be
+     #   out_sum = lhs_sum * lhs_scale + rhs_sum * rhs_scale
+     # but since rhs_sum is all 1, we can simplify it.
+-    out_sum = tl.fma(lhs_sum, lhs_scale, rhs_scale)
++    out_sum = lhs_sum * lhs_scale + rhs_scale
+     out_sum = tl.where(out_max == float("inf"), float("nan"), out_sum)
+     return out_max, out_sum
+ 
+@@ -532,7 +532,7 @@ def online_softmax_combine_with_sum(
+     lhs_scale = tl.where(lhs_max == out_max, 1.0, scale)
+     rhs_scale = tl.where(rhs_max == out_max, 1.0, scale)
+ 
+-    out_sum = tl.fma(lhs_sum, lhs_scale, rhs_sum * rhs_scale)
++    out_sum = lhs_sum * lhs_scale + rhs_sum * rhs_scale
+     out_sum = tl.where(out_max == float("inf"), float("nan"), out_sum)
+     return out_max, out_sum
+ 
+@@ -547,7 +547,7 @@ def welford_reduce(value, mean, m2, weight, first_iteration):
+         delta = value - mean
+         new_weight = weight + 1
+         new_mean = mean + delta / new_weight
+-        new_m2 = tl.fma(delta, value - new_mean, m2)
++        new_m2 = m2 + delta * (value - new_mean)
+     return new_mean, new_m2, new_weight
+ 
+ 
+@@ -559,8 +559,8 @@ def welford_combine(mean_1, m2_1, weight_1, mean_2, m2_2, weight_2):
+     new_weight = weight_1 + weight_2
+     w2_over_w = tl.where(new_weight == 0.0, 0.0, weight_2 / new_weight)
+     return (
+-        tl.fma(delta, w2_over_w, mean_1),
+-        tl.fma(delta * delta * weight_1, w2_over_w, m2_1 + m2_2),
++        mean_1 + delta * w2_over_w,
++        m2_1 + m2_2 + delta * delta * weight_1 * w2_over_w,
+         new_weight,
+     )
+ 
+@@ -601,7 +601,7 @@ def rand_eager_kernel(seed, offset_blocks, tid: tl.tensor, VEC: tl.constexpr):
+     v23 = tl.where(lane == 2, u2, u3)
+     rand_int = tl.where((lane == 0) | (lane == 1), v01, v23)
+ 
+-    return 1.0 - tl.fma(rand_int.to(tl.float32), inv, half)
++    return 1.0 - (rand_int.to(tl.float32) * inv + half)
+ 
+ 
+ @triton.jit
+diff --git a/torch/_inductor/utils.py b/torch/_inductor/utils.py
+index 7f91c467c64f3..162d9b0f75d4c 100644
+--- a/torch/_inductor/utils.py
++++ b/torch/_inductor/utils.py
+@@ -4729,22 +4729,6 @@ def is_gpu(device: str | None) -> bool:
+     return device in GPU_TYPES
+ 
+ 
+-def triton_fp_fusion_enabled() -> bool:
+-    """Whether Triton may contract multiply-adds in Inductor's kernels into FMAs.
+-
+-    Which multiply-adds Triton contracts can depend on the block size and
+-    num_warps, so deterministic mode turns it off: otherwise the result depends
+-    on the config autotuning picks.
+-    """
+-    from torch._inductor import config
+-
+-    return (
+-        config.triton.enable_fp_fusion
+-        and not config.emulate_precision_casts
+-        and not (config.deterministic or config.batch_invariant)
+-    )
+-
+-
+ def is_rocm() -> bool:
+     """Check if we're running on ROCm/HIP platform."""
+     return torch.version.hip is not None
