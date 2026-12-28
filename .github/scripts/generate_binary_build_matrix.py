@@ -148,10 +148,10 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
     # .ci/docker/requirements-ci.txt and .ci/wheel/windows/build_install_deps.py (XPU
     # builds only) exist because of this pin (#201218); lift them when XPU moves to 2026.2.
     "xpu": (
-        "intel-cmplr-lib-rt==2026.3.0 | "
-        "intel-cmplr-lib-ur==2026.3.0 | "
-        "intel-cmplr-lic-rt==2026.3.0 | "
-        "intel-sycl-rt==2026.3.0 | "
+        "intel-cmplr-lib-rt==2026.3.1 | "
+        "intel-cmplr-lib-ur==2026.3.1 | "
+        "intel-cmplr-lic-rt==2026.3.1 | "
+        "intel-sycl-rt==2026.3.1 | "
         "oneccl-devel==2022.3.0; platform_system == 'Linux' and platform_machine == 'x86_64' | "
         "oneccl==2022.3.0; platform_system == 'Linux' and platform_machine == 'x86_64' | "
         "modified-libfabric==2.7.10; platform_system == 'Linux' and platform_machine == 'x86_64' | "
@@ -160,10 +160,10 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
         "onemkl-sycl-lapack==2026.3.0 | "
         "onemkl-sycl-rng==2026.3.0 | "
         "onemkl-sycl-sparse==2026.3.0 | "
-        "dpcpp-cpp-rt==2026.3.0 | "
-        "intel-opencl-rt==2026.3.0 | "
+        "dpcpp-cpp-rt==2026.3.1 | "
+        "intel-opencl-rt==2026.3.1 | "
         "mkl==2026.3.0 | "
-        "intel-openmp==2026.3.0 | "
+        "intel-openmp==2026.3.1 | "
         "tbb==2023.3.0 | "
         "tcmlib==1.7.0 | "
         "umf==1.3.0 | "
